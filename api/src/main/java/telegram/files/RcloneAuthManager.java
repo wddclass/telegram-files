@@ -35,7 +35,7 @@ import java.util.regex.Pattern;
 public final class RcloneAuthManager {
 
     private static final Log log = LogFactory.get();
-    private static final Duration SESSION_TTL = Duration.ofMinutes(5);
+    private static final Duration SESSION_TTL = Duration.ofMinutes(15);
     private static final Duration CONFIG_STEP_TIMEOUT = Duration.ofSeconds(30);
     private static final Pattern LOCAL_AUTH_URL = Pattern.compile("http://127\\.0\\.0\\.1:(\\d+)/auth\\?state=([^\\s\"']+)");
     private static final Set<String> AUTH_BLOB_KEYS = Set.of("client_id", "client_secret", "scope", "region", "hostname");
@@ -60,6 +60,8 @@ public final class RcloneAuthManager {
         cleanupExpiredSessions();
 
         String validName = RcloneConfigStore.validateRemoteName(remoteName);
+        // 在启动 OAuth 前提前校验配置文件可写性，避免授权完成后才因权限或挂载问题写盘失败
+        RcloneConfigStore.ensureConfigWritable(configPath);
         JsonObject dump = RcloneConfigStore.dumpConfig(configPath);
         JsonObject existing = dump.getJsonObject(validName);
 
@@ -83,7 +85,7 @@ public final class RcloneAuthManager {
         }
         if (existing == null) {
             RcloneConfigStore.saveRemote(configPath, validName, type, mergedParams, false);
-        } else if (!mergedParams.isEmpty()) {
+        } else if (!mergedParams.isEmpty() || !type.equalsIgnoreCase(existing.getString("type", ""))) {
             RcloneConfigStore.saveRemote(configPath, validName, type, mergedParams, true);
         }
 
@@ -101,7 +103,7 @@ public final class RcloneAuthManager {
         sessions.put(sessionId, session);
         activeProcessSession = session;
 
-        List<String> command = buildAuthorizeCommand(type, currentConfig);
+        List<String> command = buildAuthorizeCommand(type, currentConfig, configPath);
         session.commandHint = buildManualCommandHint(type, currentConfig);
 
         try {
@@ -157,6 +159,14 @@ public final class RcloneAuthManager {
         }
 
         String sanitizedQuery = extractCallbackQuery(rawCallback, session.expectedState);
+        String callbackState = extractQueryParam(sanitizedQuery, "state");
+        if (StrUtil.isNotBlank(session.expectedState)
+                && StrUtil.isNotBlank(callbackState)
+                && !session.expectedState.equals(callbackState)) {
+            throw new IllegalArgumentException(
+                    "OAuth state mismatch (this callback belongs to an older authorization link). "
+                            + "Please click the current authorization link above and paste its new callback URL.");
+        }
         URI localCallbackUri = URI.create("http://127.0.0.1:" + session.localPort + "/?" + sanitizedQuery);
 
         try {
@@ -302,7 +312,25 @@ public final class RcloneAuthManager {
         return query;
     }
 
+    public static String extractQueryParam(String rawQuery, String paramName) {
+        if (StrUtil.isBlank(rawQuery) || StrUtil.isBlank(paramName)) {
+            return null;
+        }
+        for (String pair : rawQuery.split("&")) {
+            int eq = pair.indexOf('=');
+            String key = eq >= 0 ? pair.substring(0, eq) : pair;
+            if (paramName.equals(key)) {
+                return eq >= 0 ? pair.substring(eq + 1) : "";
+            }
+        }
+        return null;
+    }
+
     static List<String> buildAuthorizeCommand(String type, JsonObject remoteConfig) {
+        return buildAuthorizeCommand(type, remoteConfig, null);
+    }
+
+    static List<String> buildAuthorizeCommand(String type, JsonObject remoteConfig, String configPath) {
         List<String> cmd = new ArrayList<>();
         cmd.add("rclone");
         cmd.add("authorize");
@@ -310,6 +338,10 @@ public final class RcloneAuthManager {
         String blob = encodeAuthBlob(remoteConfig);
         if (blob != null) {
             cmd.add(blob);
+        }
+        if (StrUtil.isNotBlank(configPath)) {
+            cmd.add("--config");
+            cmd.add(configPath);
         }
         cmd.add("--auth-no-open-browser");
         return cmd;
@@ -419,73 +451,82 @@ public final class RcloneAuthManager {
      */
     private void applyTokenAndAdvance(AuthSession session, String tokenJson) {
         try {
-            // 启动非交互式更新流程以进入 OAuth 状态机
-            RcloneRunner.DetailedResult initRes = RcloneRunner.runSeparate(
-                    List.of("rclone", "config", "update", session.remoteName,
-                            "config_refresh_token=true",
-                            "--config", session.configPath,
-                            "--non-interactive"),
-                    CONFIG_STEP_TIMEOUT
-            );
-
-            if (!initRes.success()) {
-                fallbackWriteTokenDirectly(session, tokenJson);
-                return;
+            // 确保配置段存在且可写（即使此前未落盘也能补建）
+            JsonObject current = RcloneConfigStore.dumpConfig(session.configPath).getJsonObject(session.remoteName);
+            if (current == null || StrUtil.isBlank(current.getString("type"))) {
+                RcloneConfigStore.saveRemote(session.configPath, session.remoteName, session.type, Map.of(), current != null);
             }
 
-            JsonObject step = parseStepJson(initRes.stdout());
-            if (step == null || StrUtil.isBlank(step.getString("State"))) {
-                // 后端未触发状态机，直接写入 token
-                fallbackWriteTokenDirectly(session, tokenJson);
-                return;
-            }
+            // 在临时配置副本上一次性完成 OAuth 状态机推进，再原地写回真实 configPath（兼容单文件 bind mount）
+            JsonObject nextStep = RcloneConfigStore.withTempConfigWrite(session.configPath, tempPath -> {
+                RcloneRunner.DetailedResult initRes = RcloneRunner.runSeparate(
+                        List.of("rclone", "config", "update", session.remoteName,
+                                "config_refresh_token=true",
+                                "--config", tempPath.toString(),
+                                "--non-interactive"),
+                        CONFIG_STEP_TIMEOUT
+                );
 
-            // 最多自动推进 4 步内置 OAuth 问答（config_is_local -> config_token）
-            for (int guard = 0; guard < 4; guard++) {
-                String state = step.getString("State", "");
-                if (StrUtil.isBlank(state)) {
-                    finishSession(session);
-                    return;
+                if (!initRes.success()) {
+                    writeTokenOnTemp(tempPath, session.remoteName, tokenJson);
+                    return new JsonObject().put("State", "");
                 }
-                JsonObject option = step.getJsonObject("Option");
-                String optionName = option == null ? "" : option.getString("Name", "");
 
-                if ("config_is_local".equals(optionName) || state.startsWith("*oauth-islocal")) {
-                    step = runConfigContinue(session.configPath, session.remoteName, state, "false");
-                    continue;
+                JsonObject step = parseStepJson(initRes.stdout());
+                if (step == null || StrUtil.isBlank(step.getString("State"))) {
+                    writeTokenOnTemp(tempPath, session.remoteName, tokenJson);
+                    return new JsonObject().put("State", "");
                 }
-                if ("config_token".equals(optionName) || state.startsWith("*oauth-authorize")) {
-                    step = runConfigContinue(session.configPath, session.remoteName, state, tokenJson);
-                    continue;
-                }
-                // 进入网盘特有的后置配置问题（例如 OneDrive 选 Drive 或 Google Drive 选 Team Drive）
-                handleConfigStepResponse(session, step);
-                return;
-            }
 
-            handleConfigStepResponse(session, step);
+                // 最多自动推进 4 步内置 OAuth 问答（config_is_local -> config_token）
+                for (int guard = 0; guard < 4; guard++) {
+                    String state = step.getString("State", "");
+                    if (StrUtil.isBlank(state)) {
+                        return new JsonObject().put("State", "");
+                    }
+                    JsonObject option = step.getJsonObject("Option");
+                    String optionName = option == null ? "" : option.getString("Name", "");
+
+                    if ("config_is_local".equals(optionName) || state.startsWith("*oauth-islocal")) {
+                        step = runConfigContinueOnPath(tempPath.toString(), session.remoteName, state, "false");
+                        continue;
+                    }
+                    if ("config_token".equals(optionName) || state.startsWith("*oauth-authorize")) {
+                        step = runConfigContinueOnPath(tempPath.toString(), session.remoteName, state, tokenJson);
+                        continue;
+                    }
+                    return step;
+                }
+                return step;
+            });
+
+            handleConfigStepResponse(session, nextStep);
         } catch (RuntimeException e) {
             session.status = "failed";
             session.error = e.getMessage();
         }
     }
 
-    private void fallbackWriteTokenDirectly(AuthSession session, String tokenJson) {
+    private void writeTokenOnTemp(java.nio.file.Path tempPath, String remoteName, String tokenJson) {
         RcloneRunner.DetailedResult res = RcloneRunner.runSeparate(
-                List.of("rclone", "config", "update", session.remoteName,
+                List.of("rclone", "config", "update", remoteName,
                         "token=" + tokenJson,
                         "config_refresh_token=false",
-                        "--config", session.configPath,
+                        "--config", tempPath.toString(),
                         "--non-interactive"),
                 CONFIG_STEP_TIMEOUT
         );
-        if (!res.success()) {
+        if (!res.success() || (res.stderr() != null && res.stderr().contains("Failed to save config"))) {
             throw new IllegalStateException(StrUtil.blankToDefault(res.combinedOutput(), "Failed to save OAuth token"));
         }
-        finishSession(session);
     }
 
     private JsonObject runConfigContinue(String configPath, String remoteName, String state, String result) {
+        return RcloneConfigStore.withTempConfigWrite(configPath, tempPath ->
+                runConfigContinueOnPath(tempPath.toString(), remoteName, state, result));
+    }
+
+    private JsonObject runConfigContinueOnPath(String configPath, String remoteName, String state, String result) {
         RcloneRunner.DetailedResult res = RcloneRunner.runSeparate(
                 List.of("rclone", "config", "update", remoteName,
                         "--config", configPath,
@@ -495,7 +536,7 @@ public final class RcloneAuthManager {
                         "--result", result),
                 CONFIG_STEP_TIMEOUT
         );
-        if (!res.success()) {
+        if (!res.success() || (res.stderr() != null && res.stderr().contains("Failed to save config"))) {
             throw new IllegalStateException(StrUtil.blankToDefault(res.combinedOutput(), "rclone config update failed"));
         }
         JsonObject parsed = parseStepJson(res.stdout());

@@ -72,6 +72,11 @@ public class RcloneManagementTest {
         assertEquals("code=rawcode&state=expected-state",
                 RcloneAuthManager.extractCallbackQuery("rawcode", "expected-state"));
 
+        String googleCallback = "http://127.0.0.1:53682/?state=WpjoK08zoGXg9USzYeRGcg&iss=https://accounts.google.com&code=4/0AUn6Hd_test&scope=https://www.googleapis.com/auth/drive";
+        String googleQuery = RcloneAuthManager.extractCallbackQuery(googleCallback, "WpjoK08zoGXg9USzYeRGcg");
+        assertEquals("WpjoK08zoGXg9USzYeRGcg", RcloneAuthManager.extractQueryParam(googleQuery, "state"));
+        assertEquals("4/0AUn6Hd_test", RcloneAuthManager.extractQueryParam(googleQuery, "code"));
+
         assertThrows(IllegalArgumentException.class,
                 () -> RcloneAuthManager.extractCallbackQuery("http://127.0.0.1:53682/", "xyz"));
         assertThrows(IllegalArgumentException.class,
@@ -199,5 +204,27 @@ public class RcloneManagementTest {
 
         RcloneConfigStore.deleteRemote(confPath.toString(), "testdrive");
         assertFalse(RcloneConfigStore.dumpConfig(confPath.toString()).containsKey("testdrive"));
+
+        // 端到端测试 OAuth remote 创建 -> 写入 token -> 回答后续 teamdrive 问题 -> 落盘生效
+        RcloneConfigStore.saveRemote(confPath.toString(), "mygdrive", "drive", Map.of(), false);
+        String dummyToken = "{\"access_token\":\"tok-live\",\"token_type\":\"Bearer\",\"refresh_token\":\"ref-live\",\"expiry\":\"2099-01-01T00:00:00Z\"}";
+        JsonObject authStep = RcloneAuthManager.INSTANCE.applyTokenDirectly(confPath.toString(), "mygdrive", dummyToken);
+        if ("needs_input".equals(authStep.getString("status"))) {
+            authStep = RcloneAuthManager.INSTANCE.continueSession(authStep.getString("sessionId"), "false");
+        }
+        assertEquals("completed", authStep.getString("status"));
+        JsonObject savedDrive = RcloneConfigStore.dumpConfig(confPath.toString()).getJsonObject("mygdrive");
+        assertNotNull(savedDrive);
+        assertEquals("drive", savedDrive.getString("type"));
+        assertTrue(savedDrive.getString("token", "").contains("tok-live"));
+
+        // 特殊设备文件（如 /dev/null）应被明确拒绝，不再静默丢弃配置
+        Path devNull = Path.of("/dev/null");
+        if (Files.exists(devNull) && !Files.isRegularFile(devNull)) {
+            assertThrows(IllegalStateException.class,
+                    () -> RcloneConfigStore.ensureConfigWritable("/dev/null"));
+            JsonObject devNullStatus = RcloneConfigStore.getStatus("/dev/null");
+            assertNotNull(devNullStatus.getString("error"));
+        }
     }
 }

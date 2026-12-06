@@ -678,6 +678,12 @@ export default function RcloneManagerDialog({
     );
   };
 
+  const isAuthInProgress =
+    view === "auth" &&
+    (authSession?.status === "starting" ||
+      authSession?.status === "waiting_auth" ||
+      authSession?.status === "needs_input");
+
   return (
     <Dialog
       open={open}
@@ -688,7 +694,15 @@ export default function RcloneManagerDialog({
         onOpenChange(nextOpen);
       }}
     >
-      <DialogContent className="flex max-h-[88vh] w-[95vw] max-w-2xl flex-col overflow-hidden">
+      <DialogContent
+        className="flex max-h-[88vh] w-[95vw] max-w-2xl flex-col overflow-hidden"
+        onPointerDownOutside={(e) => {
+          if (isAuthInProgress) e.preventDefault();
+        }}
+        onInteractOutside={(e) => {
+          if (isAuthInProgress) e.preventDefault();
+        }}
+      >
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <Cloud className="h-5 w-5" />
@@ -772,6 +786,13 @@ export default function RcloneManagerDialog({
                   </Button>
                 </div>
               </div>
+
+              {status?.error && (
+                <div className="flex items-start gap-2 rounded-md border border-destructive/30 bg-destructive/10 p-3 text-xs text-destructive">
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                  <span className="break-all">{status.error}</span>
+                </div>
+              )}
 
               {loadingStatus && !status ? (
                 <div className="flex h-40 items-center justify-center gap-2 text-sm text-muted-foreground">
@@ -1387,6 +1408,16 @@ export default function RcloneManagerDialog({
                         </Button>
                       )}
                     </div>
+                    {authSession.authUrl && (
+                      <Input
+                        readOnly
+                        value={authSession.authUrl}
+                        onClick={(e) => e.currentTarget.select()}
+                        onFocus={(e) => e.currentTarget.select()}
+                        className="h-8 font-mono text-xs text-muted-foreground"
+                        aria-label={t("auth.copyAuthUrl")}
+                      />
+                    )}
                   </div>
 
                   {/* 步骤 2：远程服务器 / Docker 回调链接回填 */}

@@ -619,6 +619,7 @@ export const en: Messages = {
   toast: {
     settingsUpdated: "Settings updated",
     copied: "Successfully copied to clipboard",
+    copyFailed: "Copy failed, please select and copy manually",
     requestFailed: "Request Failed",
     key: "Key",
   },

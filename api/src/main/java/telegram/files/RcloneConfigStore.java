@@ -5,9 +5,11 @@ import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 
 import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
@@ -19,6 +21,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -53,6 +56,8 @@ public final class RcloneConfigStore {
             "scope", "region", "endpoint", "url", "host", "port", "vendor",
             "provider", "user", "drive_type", "root_folder_id", "team_drive", "hostname"
     );
+
+    private static final Object CONFIG_WRITE_LOCK = new Object();
 
     private static volatile List<JsonObject> cachedAllProviders;
 
@@ -125,7 +130,10 @@ public final class RcloneConfigStore {
 
         JsonArray remotes = new JsonArray();
         String error = null;
-        if (available) {
+        if (Files.exists(path) && !configExists) {
+            error = "Invalid rclone config path (not a regular file): " + configPath
+                    + ". Please set it to a regular file path such as /app/data/rclone/rclone.conf.";
+        } else if (available) {
             try {
                 for (JsonObject item : listRemotes(configPath)) {
                     remotes.add(item);
@@ -325,70 +333,145 @@ public final class RcloneConfigStore {
     }
 
     /**
+     * 检查目标配置文件是否可写；对于单文件只读挂载 (:ro)、目录或特殊设备文件（如 /dev/null）立即返回明确错误。
+     */
+    public static void ensureConfigWritable(String configPath) {
+        Path target = Path.of(configPath);
+        if (Files.isDirectory(target)) {
+            throw new IllegalStateException(
+                    "rclone config path is a directory, not a file: " + configPath
+                            + ". Please set it to a regular file path such as /app/data/rclone/rclone.conf.");
+        }
+        if (Files.exists(target)) {
+            if (!Files.isRegularFile(target)) {
+                throw new IllegalStateException(
+                        "rclone config path is not a regular file (" + configPath
+                                + "). Please set the Rclone config path in Settings to a regular file such as /app/data/rclone/rclone.conf.");
+            }
+            try (OutputStream ignored = Files.newOutputStream(target, StandardOpenOption.WRITE, StandardOpenOption.APPEND)) {
+                // 仅通过内核态打开校验写权限，不写入任何字节
+            } catch (IOException e) {
+                throw new IllegalStateException(
+                        "rclone config is not writable (" + configPath + "): " + e.getMessage()
+                                + ". If mounted with :ro in Docker, please remove :ro or mount a writable directory.", e);
+            }
+            return;
+        }
+        ensureParentDirectory(configPath);
+        try (OutputStream ignored = Files.newOutputStream(target, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+            // 新建空配置文件验证父目录可写
+        } catch (IOException e) {
+            throw new IllegalStateException(
+                    "Cannot create rclone config (" + configPath + "): " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * 在临时副本上执行 rclone config 修改命令，完成后原地覆写回目标 configPath。
+     * 避免 Linux 禁止对 Docker 单文件 bind mount 执行 rename() 导致 rclone 静默保存失败。
+     */
+    public static <T> T withTempConfigWrite(String configPath, Function<Path, T> action) {
+        synchronized (CONFIG_WRITE_LOCK) {
+            ensureConfigWritable(configPath);
+            Path target = Path.of(configPath);
+            Path tempFile = null;
+            try {
+                tempFile = Files.createTempFile("tf-rclone-", ".conf");
+                if (Files.isRegularFile(target)) {
+                    String existing = Files.readString(target, StandardCharsets.UTF_8);
+                    Files.writeString(tempFile, existing, StandardCharsets.UTF_8);
+                }
+                T result = action.apply(tempFile);
+                String updated = Files.isRegularFile(tempFile)
+                        ? Files.readString(tempFile, StandardCharsets.UTF_8)
+                        : "";
+                Files.writeString(target, updated, StandardCharsets.UTF_8);
+                return result;
+            } catch (IOException e) {
+                throw new IllegalStateException(
+                        "Failed to write rclone config (" + configPath + "): " + e.getMessage(), e);
+            } finally {
+                if (tempFile != null) {
+                    try {
+                        Files.deleteIfExists(tempFile);
+                    } catch (IOException ignored) {
+                    }
+                }
+            }
+        }
+    }
+
+    /**
      * 创建或更新一个 remote 的基础参数。对非 OAuth 网盘会直接写入完整配置。
      */
     public static JsonObject saveRemote(String configPath, String remoteName, String type, Map<String, String> params, boolean updateExisting) {
         String validName = validateRemoteName(remoteName);
         String validType = validateProviderType(type);
-        ensureParentDirectory(configPath);
 
         JsonObject existingDump = dumpConfig(configPath);
         boolean exists = existingDump.containsKey(validName);
 
-        List<String> cmd = new ArrayList<>();
-        cmd.add("rclone");
-        cmd.add("config");
         if (exists) {
             if (!updateExisting) {
                 throw new IllegalArgumentException("Remote already exists: " + validName);
             }
-            cmd.add("update");
-            cmd.add(validName);
-        } else {
-            cmd.add("create");
-            cmd.add(validName);
-            cmd.add(validType);
-        }
-        cmd.add("--config");
-        cmd.add(configPath);
-        cmd.add("--non-interactive");
-
-        if (exists) {
             String existingType = existingDump.getJsonObject(validName).getString("type", "");
             if (!validType.equalsIgnoreCase(existingType)) {
                 // 更改了网盘类型时先删除旧配置再重建，避免残留不兼容字段
                 deleteRemote(configPath, validName);
                 return saveRemote(configPath, validName, validType, params, false);
             }
-            cmd.add("config_refresh_token=false");
         }
 
-        if (params != null) {
-            for (Map.Entry<String, String> entry : params.entrySet()) {
-                String key = entry.getKey() == null ? "" : entry.getKey().trim();
-                String value = entry.getValue();
-                if (key.isEmpty() || value == null) {
-                    continue;
-                }
-                if (!key.matches("^[a-zA-Z0-9_]+$")) {
-                    throw new IllegalArgumentException("Invalid option key: " + key);
-                }
-                if ("type".equalsIgnoreCase(key)) {
-                    continue;
-                }
-                cmd.add(key + "=" + value);
+        withTempConfigWrite(configPath, tempPath -> {
+            List<String> cmd = new ArrayList<>();
+            cmd.add("rclone");
+            cmd.add("config");
+            if (exists) {
+                cmd.add("update");
+                cmd.add(validName);
+            } else {
+                cmd.add("create");
+                cmd.add(validName);
+                cmd.add(validType);
             }
-        }
+            cmd.add("--config");
+            cmd.add(tempPath.toString());
+            cmd.add("--non-interactive");
 
-        RcloneRunner.DetailedResult res = RcloneRunner.runSeparate(cmd, QUICK_TIMEOUT);
-        if (!res.success()) {
-            throw new IllegalStateException(StrUtil.blankToDefault(res.combinedOutput(), "Failed to save rclone remote"));
-        }
+            if (exists) {
+                cmd.add("config_refresh_token=false");
+            }
+
+            if (params != null) {
+                for (Map.Entry<String, String> entry : params.entrySet()) {
+                    String key = entry.getKey() == null ? "" : entry.getKey().trim();
+                    String value = entry.getValue();
+                    if (key.isEmpty() || value == null) {
+                        continue;
+                    }
+                    if (!key.matches("^[a-zA-Z0-9_]+$")) {
+                        throw new IllegalArgumentException("Invalid option key: " + key);
+                    }
+                    if ("type".equalsIgnoreCase(key)) {
+                        continue;
+                    }
+                    cmd.add(key + "=" + value);
+                }
+            }
+
+            RcloneRunner.DetailedResult res = RcloneRunner.runSeparate(cmd, QUICK_TIMEOUT);
+            if (!res.success() || (res.stderr() != null && res.stderr().contains("Failed to save config"))) {
+                throw new IllegalStateException(StrUtil.blankToDefault(res.combinedOutput(), "Failed to save rclone remote"));
+            }
+            return null;
+        });
 
         JsonObject updated = dumpConfig(configPath).getJsonObject(validName);
-        return updated == null
-                ? new JsonObject().put("name", validName).put("type", validType)
-                : summarizeRemote(validName, updated);
+        if (updated == null || StrUtil.isBlank(updated.getString("type"))) {
+            throw new IllegalStateException("Remote was not persisted with a valid type to rclone config: " + configPath);
+        }
+        return summarizeRemote(validName, updated);
     }
 
     /**
@@ -443,13 +526,16 @@ public final class RcloneConfigStore {
         if (!Files.isRegularFile(Path.of(configPath))) {
             return;
         }
-        RcloneRunner.DetailedResult res = RcloneRunner.runSeparate(
-                List.of("rclone", "config", "delete", validName, "--config", configPath),
-                QUICK_TIMEOUT
-        );
-        if (!res.success()) {
-            throw new IllegalStateException(StrUtil.blankToDefault(res.combinedOutput(), "Failed to delete rclone remote"));
-        }
+        withTempConfigWrite(configPath, tempPath -> {
+            RcloneRunner.DetailedResult res = RcloneRunner.runSeparate(
+                    List.of("rclone", "config", "delete", validName, "--config", tempPath.toString()),
+                    QUICK_TIMEOUT
+            );
+            if (!res.success() || (res.stderr() != null && res.stderr().contains("Failed to save config"))) {
+                throw new IllegalStateException(StrUtil.blankToDefault(res.combinedOutput(), "Failed to delete rclone remote"));
+            }
+            return null;
+        });
     }
 
     /**
@@ -626,19 +712,21 @@ public final class RcloneConfigStore {
             throw new IllegalArgumentException("Invalid rclone.conf: no [remote] section found");
         }
 
-        ensureParentDirectory(configPath);
-        Path targetPath = Path.of(configPath);
-        String nextContent;
-        try {
-            if (!replace && Files.isRegularFile(targetPath)) {
-                String existing = Files.readString(targetPath, StandardCharsets.UTF_8);
-                nextContent = mergeIniContent(existing, content);
-            } else {
-                nextContent = content.trim() + "\n";
+        synchronized (CONFIG_WRITE_LOCK) {
+            ensureConfigWritable(configPath);
+            Path targetPath = Path.of(configPath);
+            String nextContent;
+            try {
+                if (!replace && Files.isRegularFile(targetPath)) {
+                    String existing = Files.readString(targetPath, StandardCharsets.UTF_8);
+                    nextContent = mergeIniContent(existing, content);
+                } else {
+                    nextContent = content.trim() + "\n";
+                }
+                Files.writeString(targetPath, nextContent, StandardCharsets.UTF_8);
+            } catch (IOException e) {
+                throw new IllegalStateException("Failed to write rclone config: " + e.getMessage(), e);
             }
-            Files.writeString(targetPath, nextContent, StandardCharsets.UTF_8);
-        } catch (IOException e) {
-            throw new IllegalStateException("Failed to write rclone config: " + e.getMessage(), e);
         }
         return listRemotes(configPath);
     }
@@ -810,16 +898,19 @@ public final class RcloneConfigStore {
     }
 
     static void removeKeysFromConfigFile(String configPath, String sectionName, Set<String> keysToRemove) {
-        Path path = Path.of(configPath);
-        if (!Files.isRegularFile(path)) {
-            return;
-        }
-        try {
-            String original = Files.readString(path, StandardCharsets.UTF_8);
-            String updated = removeIniKeys(original, sectionName, keysToRemove);
-            Files.writeString(path, updated, StandardCharsets.UTF_8);
-        } catch (IOException e) {
-            throw new IllegalStateException("Failed to update rclone config: " + e.getMessage(), e);
+        synchronized (CONFIG_WRITE_LOCK) {
+            Path path = Path.of(configPath);
+            if (!Files.isRegularFile(path)) {
+                return;
+            }
+            ensureConfigWritable(configPath);
+            try {
+                String original = Files.readString(path, StandardCharsets.UTF_8);
+                String updated = removeIniKeys(original, sectionName, keysToRemove);
+                Files.writeString(path, updated, StandardCharsets.UTF_8);
+            } catch (IOException e) {
+                throw new IllegalStateException("Failed to update rclone config: " + e.getMessage(), e);
+            }
         }
     }
 

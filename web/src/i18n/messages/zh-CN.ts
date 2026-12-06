@@ -598,6 +598,7 @@ const zhCN = {
   toast: {
     settingsUpdated: "设置已更新",
     copied: "已复制到剪贴板",
+    copyFailed: "复制失败，请手动选中复制",
     requestFailed: "请求失败",
     key: "请求",
   },
