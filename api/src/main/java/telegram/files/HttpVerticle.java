@@ -76,6 +76,7 @@ public class HttpVerticle extends AbstractVerticle {
 
     @Override
     public void stop(Promise<Void> stopPromise) {
+        RcloneAuthManager.INSTANCE.closeAll();
         AutomationsHolder.INSTANCE.saveAutoRecords()
                 .onComplete(ignore -> {
                     log.info("Http verticle stopped!");
@@ -155,6 +156,23 @@ public class HttpVerticle extends AbstractVerticle {
         router.get("/settings").handler(this::handleSettings);
         router.post("/settings/create").handler(this::handleSettingsCreate);
         router.post("/settings/rclone-path-preview").handler(this::handleRclonePathPreview);
+
+        router.get("/rclone/status").handler(this::handleRcloneStatus);
+        router.get("/rclone/providers").handler(this::handleRcloneProviders);
+        router.post("/rclone/remotes").handler(this::handleRcloneSaveRemote);
+        router.post("/rclone/remotes/:name/test").handler(this::handleRcloneTestRemote);
+        router.post("/rclone/remotes/:name/logout").handler(this::handleRcloneLogoutRemote);
+        router.post("/rclone/remotes/:name/delete").handler(this::handleRcloneDeleteRemote);
+        router.post("/rclone/remotes/:name/token").handler(this::handleRcloneApplyToken);
+        router.post("/rclone/auth/start").handler(this::handleRcloneAuthStart);
+        router.get("/rclone/auth/:sessionId").handler(this::handleRcloneAuthGet);
+        router.post("/rclone/auth/:sessionId/callback").handler(this::handleRcloneAuthCallback);
+        router.post("/rclone/auth/:sessionId/token").handler(this::handleRcloneAuthToken);
+        router.post("/rclone/auth/:sessionId/continue").handler(this::handleRcloneAuthContinue);
+        router.post("/rclone/auth/:sessionId/cancel").handler(this::handleRcloneAuthCancel);
+        router.get("/rclone/browse").handler(this::handleRcloneBrowse);
+        router.post("/rclone/mkdir").handler(this::handleRcloneMkdir);
+        router.post("/rclone/config/import").handler(this::handleRcloneConfigImport);
 
         router.post("/telegram/create").handler(this::handleTelegramCreate);
         router.post("/telegram/:telegramId/delete").handler(this::handleTelegramDelete);
@@ -409,6 +427,225 @@ public class HttpVerticle extends AbstractVerticle {
                     }
                 })
                 .onFailure(ctx::fail);
+    }
+
+    private Future<String> resolveRcloneConfigPath(String requestedConfigPath) {
+        if (StrUtil.isNotBlank(requestedConfigPath)) {
+            return Future.succeededFuture(requestedConfigPath.trim());
+        }
+        return DataVerticle.settingRepository.<SettingRclone>getByKey(SettingKey.rclone)
+                .recover(_ -> Future.succeededFuture(SettingRclone.defaults()))
+                .map(settings -> (settings == null ? SettingRclone.defaults() : settings).resolvedConfigPath(Config.APP_ROOT));
+    }
+
+    private void respondRcloneError(RoutingContext ctx, Throwable err) {
+        int status = err instanceof IllegalArgumentException ? 400 : 500;
+        String message = err == null || StrUtil.isBlank(err.getMessage()) ? "Rclone operation failed" : err.getMessage();
+        ctx.response()
+                .setStatusCode(status)
+                .putHeader("Content-Type", "application/json")
+                .end(new JsonObject().put("error", message).encode());
+    }
+
+    private static Map<String, String> extractStringMap(JsonObject obj) {
+        Map<String, String> map = new LinkedHashMap<>();
+        if (obj == null) {
+            return map;
+        }
+        for (String key : obj.fieldNames()) {
+            Object val = obj.getValue(key);
+            if (val != null) {
+                map.put(key, String.valueOf(val));
+            }
+        }
+        return map;
+    }
+
+    private void handleRcloneStatus(RoutingContext ctx) {
+        String requestedPath = ctx.request().getParam("configPath");
+        resolveRcloneConfigPath(requestedPath)
+                .compose(configPath -> vertx.executeBlocking(() -> RcloneConfigStore.getStatus(configPath)))
+                .onSuccess(ctx::json)
+                .onFailure(err -> respondRcloneError(ctx, err));
+    }
+
+    private void handleRcloneProviders(RoutingContext ctx) {
+        vertx.executeBlocking(RcloneConfigStore::listProviders)
+                .onSuccess(ctx::json)
+                .onFailure(err -> respondRcloneError(ctx, err));
+    }
+
+    private void handleRcloneSaveRemote(RoutingContext ctx) {
+        JsonObject body = ctx.body().asJsonObject();
+        if (body == null) {
+            respondRcloneError(ctx, new IllegalArgumentException("Request body is required"));
+            return;
+        }
+        String name = body.getString("name", "");
+        String type = body.getString("type", "");
+        String requestedPath = body.getString("configPath", "");
+        boolean update = body.getBoolean("update", false);
+        Map<String, String> params = extractStringMap(body.getJsonObject("params"));
+
+        resolveRcloneConfigPath(requestedPath)
+                .compose(configPath -> vertx.executeBlocking(() ->
+                        RcloneConfigStore.saveRemote(configPath, name, type, params, update)))
+                .onSuccess(remote -> ctx.json(new JsonObject().put("remote", remote)))
+                .onFailure(err -> respondRcloneError(ctx, err));
+    }
+
+    private void handleRcloneTestRemote(RoutingContext ctx) {
+        String name = ctx.pathParam("name");
+        JsonObject body = ctx.body().asJsonObject();
+        String requestedPath = body == null ? ctx.request().getParam("configPath") : body.getString("configPath", "");
+        resolveRcloneConfigPath(requestedPath)
+                .compose(configPath -> vertx.executeBlocking(() -> RcloneConfigStore.testRemote(configPath, name)))
+                .onSuccess(ctx::json)
+                .onFailure(err -> respondRcloneError(ctx, err));
+    }
+
+    private void handleRcloneLogoutRemote(RoutingContext ctx) {
+        String name = ctx.pathParam("name");
+        JsonObject body = ctx.body().asJsonObject();
+        String requestedPath = body == null ? ctx.request().getParam("configPath") : body.getString("configPath", "");
+        resolveRcloneConfigPath(requestedPath)
+                .compose(configPath -> vertx.executeBlocking(() -> RcloneConfigStore.logoutRemote(configPath, name)))
+                .onSuccess(ctx::json)
+                .onFailure(err -> respondRcloneError(ctx, err));
+    }
+
+    private void handleRcloneDeleteRemote(RoutingContext ctx) {
+        String name = ctx.pathParam("name");
+        JsonObject body = ctx.body().asJsonObject();
+        String requestedPath = body == null ? ctx.request().getParam("configPath") : body.getString("configPath", "");
+        resolveRcloneConfigPath(requestedPath)
+                .compose(configPath -> vertx.executeBlocking(() -> {
+                    RcloneConfigStore.deleteRemote(configPath, name);
+                    return new JsonObject().put("deleted", true).put("name", name);
+                }))
+                .onSuccess(ctx::json)
+                .onFailure(err -> respondRcloneError(ctx, err));
+    }
+
+    private void handleRcloneApplyToken(RoutingContext ctx) {
+        String name = ctx.pathParam("name");
+        JsonObject body = ctx.body().asJsonObject();
+        if (body == null) {
+            respondRcloneError(ctx, new IllegalArgumentException("Request body is required"));
+            return;
+        }
+        String token = body.getString("token", "");
+        String requestedPath = body.getString("configPath", "");
+        resolveRcloneConfigPath(requestedPath)
+                .compose(configPath -> vertx.executeBlocking(() ->
+                        RcloneAuthManager.INSTANCE.applyTokenDirectly(configPath, name, token)))
+                .onSuccess(ctx::json)
+                .onFailure(err -> respondRcloneError(ctx, err));
+    }
+
+    private void handleRcloneAuthStart(RoutingContext ctx) {
+        JsonObject body = ctx.body().asJsonObject();
+        if (body == null) {
+            respondRcloneError(ctx, new IllegalArgumentException("Request body is required"));
+            return;
+        }
+        String name = body.getString("name", "");
+        String type = body.getString("type", "");
+        String requestedPath = body.getString("configPath", "");
+        Map<String, String> params = extractStringMap(body.getJsonObject("params"));
+
+        resolveRcloneConfigPath(requestedPath)
+                .compose(configPath -> vertx.executeBlocking(() ->
+                        RcloneAuthManager.INSTANCE.startSession(configPath, name, type, params)))
+                .onSuccess(ctx::json)
+                .onFailure(err -> respondRcloneError(ctx, err));
+    }
+
+    private void handleRcloneAuthGet(RoutingContext ctx) {
+        String sessionId = ctx.pathParam("sessionId");
+        vertx.executeBlocking(() -> RcloneAuthManager.INSTANCE.getSession(sessionId))
+                .onSuccess(ctx::json)
+                .onFailure(err -> respondRcloneError(ctx, err));
+    }
+
+    private void handleRcloneAuthCallback(RoutingContext ctx) {
+        String sessionId = ctx.pathParam("sessionId");
+        JsonObject body = ctx.body().asJsonObject();
+        String callbackUrl = body == null ? "" : body.getString("callbackUrl", "");
+        vertx.executeBlocking(() -> RcloneAuthManager.INSTANCE.submitCallback(sessionId, callbackUrl))
+                .onSuccess(ctx::json)
+                .onFailure(err -> respondRcloneError(ctx, err));
+    }
+
+    private void handleRcloneAuthToken(RoutingContext ctx) {
+        String sessionId = ctx.pathParam("sessionId");
+        JsonObject body = ctx.body().asJsonObject();
+        String token = body == null ? "" : body.getString("token", "");
+        vertx.executeBlocking(() -> RcloneAuthManager.INSTANCE.submitTokenToSession(sessionId, token))
+                .onSuccess(ctx::json)
+                .onFailure(err -> respondRcloneError(ctx, err));
+    }
+
+    private void handleRcloneAuthContinue(RoutingContext ctx) {
+        String sessionId = ctx.pathParam("sessionId");
+        JsonObject body = ctx.body().asJsonObject();
+        String answer = body == null ? "" : body.getString("answer", "");
+        vertx.executeBlocking(() -> RcloneAuthManager.INSTANCE.continueSession(sessionId, answer))
+                .onSuccess(ctx::json)
+                .onFailure(err -> respondRcloneError(ctx, err));
+    }
+
+    private void handleRcloneAuthCancel(RoutingContext ctx) {
+        String sessionId = ctx.pathParam("sessionId");
+        vertx.executeBlocking(() -> RcloneAuthManager.INSTANCE.cancelSession(sessionId))
+                .onSuccess(ctx::json)
+                .onFailure(err -> respondRcloneError(ctx, err));
+    }
+
+    private void handleRcloneBrowse(RoutingContext ctx) {
+        String remote = ctx.request().getParam("remote");
+        String path = ctx.request().getParam("path");
+        String requestedPath = ctx.request().getParam("configPath");
+        resolveRcloneConfigPath(requestedPath)
+                .compose(configPath -> vertx.executeBlocking(() ->
+                        RcloneConfigStore.browseDirectories(configPath, remote, path)))
+                .onSuccess(ctx::json)
+                .onFailure(err -> respondRcloneError(ctx, err));
+    }
+
+    private void handleRcloneMkdir(RoutingContext ctx) {
+        JsonObject body = ctx.body().asJsonObject();
+        if (body == null) {
+            respondRcloneError(ctx, new IllegalArgumentException("Request body is required"));
+            return;
+        }
+        String remote = body.getString("remote", "");
+        String path = body.getString("path", "");
+        String folderName = body.getString("name", "");
+        String requestedPath = body.getString("configPath", "");
+        resolveRcloneConfigPath(requestedPath)
+                .compose(configPath -> vertx.executeBlocking(() ->
+                        RcloneConfigStore.createDirectory(configPath, remote, path, folderName)))
+                .onSuccess(ctx::json)
+                .onFailure(err -> respondRcloneError(ctx, err));
+    }
+
+    private void handleRcloneConfigImport(RoutingContext ctx) {
+        JsonObject body = ctx.body().asJsonObject();
+        if (body == null) {
+            respondRcloneError(ctx, new IllegalArgumentException("Request body is required"));
+            return;
+        }
+        String content = body.getString("content", "");
+        boolean replace = body.getBoolean("replace", false);
+        String requestedPath = body.getString("configPath", "");
+        resolveRcloneConfigPath(requestedPath)
+                .compose(configPath -> vertx.executeBlocking(() -> {
+                    List<JsonObject> remotes = RcloneConfigStore.importConfig(configPath, content, replace);
+                    return new JsonObject().put("remotes", new JsonArray(remotes));
+                }))
+                .onSuccess(ctx::json)
+                .onFailure(err -> respondRcloneError(ctx, err));
     }
 
     private void handleSettings(RoutingContext ctx) {

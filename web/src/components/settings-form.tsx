@@ -1,4 +1,12 @@
-import { Bell, Copy } from "lucide-react";
+import {
+  AlertTriangle,
+  Bell,
+  Cloud,
+  Copy,
+  FolderOpen,
+  LogIn,
+  Settings2,
+} from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
@@ -10,6 +18,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
 import React, { type FormEvent, useEffect, useState } from "react";
 import { useSettings } from "@/hooks/use-settings";
 import { useTelegramAccount } from "@/hooks/use-telegram-account";
@@ -19,6 +28,14 @@ import TimeRangeSelector from "@/components/ui/time-range-selector";
 import { Switch } from "@/components/ui/switch";
 import { type SettingKey } from "@/lib/types";
 import { request } from "@/lib/api";
+import {
+  fetchRcloneStatus,
+  joinRemoteTarget,
+  splitRemoteTarget,
+  type RcloneStatus,
+} from "@/lib/rclone-api";
+import RcloneManagerDialog from "@/components/rclone-manager-dialog";
+import RcloneDirectoryDialog from "@/components/rclone-directory-dialog";
 import { useTranslations } from "next-intl";
 import {
   DEFAULT_LOCALE,
@@ -77,6 +94,7 @@ export default function SettingsForm() {
   const { account } = useTelegramAccount();
   const [, copyToClipboard] = useCopyToClipboard();
   const t = useTranslations("settings");
+  const tRclone = useTranslations("rclone");
   const tCommon = useTranslations("common");
   const tType = useTranslations("fileType");
   const tErrors = useTranslations("settings.errors");
@@ -96,6 +114,39 @@ export default function SettingsForm() {
   ];
 
   const rclone = parseRclone(settings?.rclone);
+  const rcloneConfigPath = rclone.configPath;
+  const { remoteName: selectedRemoteName, dirPath: selectedDirPath } =
+    splitRemoteTarget(rclone.remote);
+  const [rcloneStatus, setRcloneStatus] = useState<RcloneStatus | null>(null);
+  const [managerOpen, setManagerOpen] = useState(false);
+  const [reloginTarget, setReloginTarget] = useState<string | null>(null);
+  const [dirDialogOpen, setDirDialogOpen] = useState(false);
+
+  const loadRcloneStatus = async (pathOverride?: string) => {
+    try {
+      const data = await fetchRcloneStatus(pathOverride || undefined);
+      setRcloneStatus(data);
+    } catch {
+      setRcloneStatus(null);
+    }
+  };
+
+  useEffect(() => {
+    const handle = window.setTimeout(() => {
+      void fetchRcloneStatus(rcloneConfigPath || undefined)
+        .then((data) => setRcloneStatus(data))
+        .catch(() => setRcloneStatus(null));
+    }, 250);
+    return () => window.clearTimeout(handle);
+  }, [rcloneConfigPath]);
+
+  const activeRemoteInfo = rcloneStatus?.remotes.find(
+    (item) => item.name === selectedRemoteName,
+  );
+  const activeRemoteNeedsAuth =
+    Boolean(activeRemoteInfo) &&
+    activeRemoteInfo?.status !== "connected";
+
   const [pathPreview, setPathPreview] = useState<{
     destination?: string;
     error?: string;
@@ -148,10 +199,11 @@ export default function SettingsForm() {
   };
 
   return (
-    <form
-      onSubmit={handleSave}
-      className="flex h-full flex-col overflow-hidden"
-    >
+    <>
+      <form
+        onSubmit={handleSave}
+        className="flex h-full flex-col overflow-hidden"
+      >
       <div className="no-scrollbar flex flex-col space-y-4 overflow-y-scroll">
         <p className="rounded-md bg-gray-50 p-2 text-sm text-muted-foreground dark:bg-gray-700">
           <Bell className="mr-2 inline-block h-4 w-4" />
@@ -354,17 +406,186 @@ export default function SettingsForm() {
           </div>
         </div>
         <div className="flex w-full flex-col space-y-4 rounded-md border p-4 shadow">
-          <div className="flex items-center justify-between">
-            <Label htmlFor="rclone-enabled">{t("rcloneTitle")}</Label>
-            <Switch
-              id="rclone-enabled"
-              checked={rclone.enabled}
-              onCheckedChange={(checked) => updateRclone({ enabled: checked })}
-            />
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Label htmlFor="rclone-enabled">{t("rcloneTitle")}</Label>
+              {rcloneStatus && (
+                <Badge variant="secondary" className="text-[11px]">
+                  {tRclone("manager.configuredCount", {
+                    count: rcloneStatus.remotes.length,
+                  })}
+                </Badge>
+              )}
+            </div>
+            <div className="flex items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-7 gap-1.5 text-xs"
+                onClick={() => {
+                  setReloginTarget(null);
+                  setManagerOpen(true);
+                }}
+              >
+                <Cloud className="h-3.5 w-3.5" />
+                {tRclone("actions.manageRemotes")}
+              </Button>
+              <Switch
+                id="rclone-enabled"
+                checked={rclone.enabled}
+                onCheckedChange={(checked) => updateRclone({ enabled: checked })}
+              />
+            </div>
           </div>
           <p className="text-xs text-muted-foreground">
             {t("rcloneHint")}
           </p>
+
+          {/* 当前网盘登录状态告警条（已登出 / 已过期 / 待完成配置时一键重新登录） */}
+          {activeRemoteNeedsAuth && activeRemoteInfo && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-300">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="h-4 w-4 shrink-0" />
+                <span>
+                  {tRclone("settingsBanner.needsRelogin", {
+                    name: activeRemoteInfo.name,
+                  })}
+                </span>
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                className="h-7 gap-1.5 text-xs"
+                onClick={() => {
+                  setReloginTarget(activeRemoteInfo.name);
+                  setManagerOpen(true);
+                }}
+              >
+                <LogIn className="h-3.5 w-3.5" />
+                {tRclone("actions.relogin")}
+              </Button>
+            </div>
+          )}
+
+          {selectedRemoteName &&
+            rcloneStatus &&
+            !activeRemoteInfo && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-300">
+                <div className="flex items-center gap-2">
+                  <AlertTriangle className="h-4 w-4 shrink-0" />
+                  <span>
+                    {tRclone("settingsBanner.notConfigured", {
+                      name: selectedRemoteName,
+                    })}
+                  </span>
+                </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-7 gap-1.5 text-xs"
+                  onClick={() => {
+                    setReloginTarget(null);
+                    setManagerOpen(true);
+                  }}
+                >
+                  <Settings2 className="h-3.5 w-3.5" />
+                  {tRclone("actions.manageRemotes")}
+                </Button>
+              </div>
+            )}
+
+          {/* 选择已配置网盘与远程目标目录 */}
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="flex flex-col space-y-2">
+              <Label>{tRclone("fields.selectRemote")}</Label>
+              <Select
+                value={
+                  activeRemoteInfo ? activeRemoteInfo.name : "__unselected__"
+                }
+                onValueChange={(value) => {
+                  if (value === "__manage__") {
+                    setReloginTarget(null);
+                    setManagerOpen(true);
+                    return;
+                  }
+                  if (value === "__unselected__") return;
+                  updateRclone({
+                    remote: joinRemoteTarget(value, selectedDirPath),
+                  });
+                }}
+              >
+                <SelectTrigger>
+                  <SelectValue
+                    placeholder={tRclone("fields.selectRemotePlaceholder")}
+                  />
+                </SelectTrigger>
+                <SelectContent>
+                  {rcloneStatus?.remotes.length ? (
+                    rcloneStatus.remotes.map((item) => (
+                      <SelectItem key={item.name} value={item.name}>
+                        <span className="inline-flex items-center gap-2">
+                          <span
+                            className={`inline-block h-2 w-2 rounded-full ${
+                              item.status === "connected"
+                                ? "bg-emerald-500"
+                                : "bg-amber-500"
+                            }`}
+                          />
+                          <span>{item.name}</span>
+                          <span className="text-xs text-muted-foreground">
+                            ({item.type}
+                            {item.status !== "connected"
+                              ? ` · ${tRclone("status.loggedOutShort")}`
+                              : ""}
+                            )
+                          </span>
+                        </span>
+                      </SelectItem>
+                    ))
+                  ) : (
+                    <SelectItem value="__manage__">
+                      {tRclone("fields.noRemoteAddNow")}
+                    </SelectItem>
+                  )}
+                </SelectContent>
+              </Select>
+            </div>
+
+            <div className="flex flex-col space-y-2">
+              <Label htmlFor="rclone-dir">{tRclone("fields.targetDir")}</Label>
+              <div className="flex gap-2">
+                <Input
+                  id="rclone-dir"
+                  value={selectedDirPath}
+                  placeholder={tRclone("fields.targetDirPlaceholder")}
+                  disabled={!selectedRemoteName}
+                  onChange={(event) => {
+                    if (!selectedRemoteName) return;
+                    updateRclone({
+                      remote: joinRemoteTarget(
+                        selectedRemoteName,
+                        event.target.value,
+                      ),
+                    });
+                  }}
+                />
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="shrink-0 gap-1.5"
+                  disabled={!selectedRemoteName || activeRemoteNeedsAuth}
+                  onClick={() => setDirDialogOpen(true)}
+                >
+                  <FolderOpen className="h-4 w-4" />
+                  {tRclone("actions.browseDir")}
+                </Button>
+              </div>
+            </div>
+          </div>
+
           <div className="flex flex-col space-y-2">
             <Label htmlFor="rclone-remote">{t("remotePath")}</Label>
             <Input
@@ -579,5 +800,41 @@ export default function SettingsForm() {
         </Button>
       </DialogFooter>
     </form>
+
+    <RcloneManagerDialog
+      open={managerOpen}
+      onOpenChange={(nextOpen) => {
+        setManagerOpen(nextOpen);
+        if (!nextOpen) {
+          setReloginTarget(null);
+          void loadRcloneStatus(rcloneConfigPath);
+        }
+      }}
+      configPath={rclone.configPath || undefined}
+      activeRemoteName={selectedRemoteName}
+      initialReloginRemote={reloginTarget}
+      onStatusChanged={(nextStatus) => setRcloneStatus(nextStatus)}
+      onSelectRemote={(remoteName, openBrowser) => {
+        const nextDir = remoteName === selectedRemoteName ? selectedDirPath : "";
+        updateRclone({ remote: joinRemoteTarget(remoteName, nextDir) });
+        if (openBrowser) {
+          setDirDialogOpen(true);
+        }
+      }}
+    />
+
+    <RcloneDirectoryDialog
+      open={dirDialogOpen}
+      onOpenChange={setDirDialogOpen}
+      remoteName={selectedRemoteName}
+      initialPath={selectedDirPath}
+      configPath={rclone.configPath || undefined}
+      onSelect={(fullRemotePath) => updateRclone({ remote: fullRemotePath })}
+      onReloginRequest={(remoteName) => {
+        setReloginTarget(remoteName);
+        setManagerOpen(true);
+      }}
+    />
+  </>
   );
 }

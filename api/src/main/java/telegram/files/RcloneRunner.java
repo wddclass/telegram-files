@@ -14,6 +14,20 @@ public final class RcloneRunner {
     public record Result(boolean success, String output) {
     }
 
+    public record DetailedResult(boolean success, int exitCode, String stdout, String stderr) {
+        public String combinedOutput() {
+            String out = stdout == null ? "" : stdout.trim();
+            String err = stderr == null ? "" : stderr.trim();
+            if (out.isEmpty()) {
+                return err;
+            }
+            if (err.isEmpty()) {
+                return out;
+            }
+            return out + "\n" + err;
+        }
+    }
+
     private RcloneRunner() {
     }
 
@@ -25,7 +39,7 @@ public final class RcloneRunner {
             process = builder.start();
             StringBuilder output = new StringBuilder();
             Process running = process;
-            Thread reader = Thread.startVirtualThread(() -> read(running.getInputStream(), output));
+            Thread reader = Thread.startVirtualThread(() -> read(running.getInputStream(), output, 4000));
             boolean finished = process.waitFor(timeout.toMillis(), TimeUnit.MILLISECONDS);
             if (!finished) {
                 process.destroyForcibly();
@@ -48,11 +62,48 @@ public final class RcloneRunner {
         }
     }
 
-    private static void read(InputStream input, StringBuilder output) {
+    public static DetailedResult runSeparate(List<String> command, Duration timeout) {
+        return runSeparate(command, timeout, 256 * 1024);
+    }
+
+    public static DetailedResult runSeparate(List<String> command, Duration timeout, int maxStdoutChars) {
+        Process process = null;
+        try {
+            ProcessBuilder builder = new ProcessBuilder(command);
+            process = builder.start();
+            StringBuilder stdout = new StringBuilder();
+            StringBuilder stderr = new StringBuilder();
+            Process running = process;
+            Thread outReader = Thread.startVirtualThread(() -> read(running.getInputStream(), stdout, maxStdoutChars));
+            Thread errReader = Thread.startVirtualThread(() -> read(running.getErrorStream(), stderr, 8192));
+            boolean finished = process.waitFor(timeout.toMillis(), TimeUnit.MILLISECONDS);
+            if (!finished) {
+                process.destroyForcibly();
+                outReader.join(1000);
+                errReader.join(1000);
+                return new DetailedResult(false, -1, stdout.toString().trim(), trim("rclone timed out\n" + stderr));
+            }
+            outReader.join(2000);
+            errReader.join(2000);
+            int code = process.exitValue();
+            return new DetailedResult(code == 0, code, stdout.toString().trim(), stderr.toString().trim());
+        } catch (IOException e) {
+            return new DetailedResult(false, -1, "",
+                    "Failed to start rclone. Install rclone and make sure it is on PATH. " + e.getMessage());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            if (process != null) {
+                process.destroyForcibly();
+            }
+            return new DetailedResult(false, -1, "", "rclone was interrupted");
+        }
+    }
+
+    private static void read(InputStream input, StringBuilder output, int maxChars) {
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(input, StandardCharsets.UTF_8))) {
             String line;
             while ((line = reader.readLine()) != null) {
-                if (output.length() < 4000) {
+                if (output.length() < maxChars) {
                     output.append(line).append('\n');
                 }
             }

@@ -39,7 +39,6 @@ export const SettingsDialog: React.FC = () => {
       </DialogTrigger>
       <DialogContent
         className="md:max-w-2/3 h-full w-full max-w-full md:h-3/4 md:w-2/3"
-        onPointerDownOutside={() => setIsOpen(false)}
         aria-describedby={undefined}
       >
         <VisuallyHidden>
