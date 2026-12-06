@@ -6,9 +6,11 @@ import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -56,6 +58,24 @@ public class RcloneManagementTest {
         JsonObject parsedCli = new JsonObject(RcloneConfigStore.extractTokenJson(cliOutput));
         assertEquals("tok123", parsedCli.getString("access_token"));
         assertEquals("ref456", parsedCli.getString("refresh_token"));
+
+        // rclone authorize 带自定义 client_id/client_secret/scope 参数 blob 时输出无 padding 的 Base64 包装 JSON
+        String wrappedJson = new JsonObject().put("token", plain).encode();
+        String base64Blob = Base64.getEncoder().withoutPadding().encodeToString(wrappedJson.getBytes(StandardCharsets.UTF_8));
+        String blobCliOutput = """
+                2026/12/06 17:37:00 NOTICE: Waiting for code...
+                2026/12/06 17:37:10 NOTICE: Got code
+                Paste the following into your remote machine --->
+                %s
+                <---End paste
+                """.formatted(base64Blob);
+        JsonObject parsedBlob = new JsonObject(RcloneConfigStore.extractTokenJson(blobCliOutput));
+        assertEquals("abc", parsedBlob.getString("access_token"));
+        assertEquals("def", parsedBlob.getString("refresh_token"));
+
+        // 直接粘贴裸 Base64 字符串也应正常解析
+        JsonObject parsedRawBase64 = new JsonObject(RcloneConfigStore.extractTokenJson(base64Blob));
+        assertEquals("abc", parsedRawBase64.getString("access_token"));
 
         assertThrows(IllegalArgumentException.class, () -> RcloneConfigStore.extractTokenJson("{}"));
         assertThrows(IllegalArgumentException.class, () -> RcloneConfigStore.extractTokenJson("not json"));
@@ -205,10 +225,13 @@ public class RcloneManagementTest {
         RcloneConfigStore.deleteRemote(confPath.toString(), "testdrive");
         assertFalse(RcloneConfigStore.dumpConfig(confPath.toString()).containsKey("testdrive"));
 
-        // 端到端测试 OAuth remote 创建 -> 写入 token -> 回答后续 teamdrive 问题 -> 落盘生效
-        RcloneConfigStore.saveRemote(confPath.toString(), "mygdrive", "drive", Map.of(), false);
+        // 端到端测试带自定义 client_id/client_secret 的 OAuth remote 创建 -> Base64 包装 token 写入 -> 回答 teamdrive 问题 -> 落盘生效
+        RcloneConfigStore.saveRemote(confPath.toString(), "mygdrive", "drive",
+                Map.of("client_id", "my-cid", "client_secret", "my-csec"), false);
         String dummyToken = "{\"access_token\":\"tok-live\",\"token_type\":\"Bearer\",\"refresh_token\":\"ref-live\",\"expiry\":\"2099-01-01T00:00:00Z\"}";
-        JsonObject authStep = RcloneAuthManager.INSTANCE.applyTokenDirectly(confPath.toString(), "mygdrive", dummyToken);
+        String wrappedDummy = java.util.Base64.getEncoder().withoutPadding().encodeToString(
+                new JsonObject().put("token", dummyToken).encode().getBytes(StandardCharsets.UTF_8));
+        JsonObject authStep = RcloneAuthManager.INSTANCE.applyTokenDirectly(confPath.toString(), "mygdrive", wrappedDummy);
         if ("needs_input".equals(authStep.getString("status"))) {
             authStep = RcloneAuthManager.INSTANCE.continueSession(authStep.getString("sessionId"), "false");
         }
@@ -216,6 +239,7 @@ public class RcloneManagementTest {
         JsonObject savedDrive = RcloneConfigStore.dumpConfig(confPath.toString()).getJsonObject("mygdrive");
         assertNotNull(savedDrive);
         assertEquals("drive", savedDrive.getString("type"));
+        assertEquals("my-cid", savedDrive.getString("client_id"));
         assertTrue(savedDrive.getString("token", "").contains("tok-live"));
 
         // 特殊设备文件（如 /dev/null）应被明确拒绝，不再静默丢弃配置

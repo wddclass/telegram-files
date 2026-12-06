@@ -14,6 +14,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -300,7 +301,7 @@ public final class RcloneConfigStore {
     }
 
     /**
-     * 从用户粘贴的文本（纯 JSON 或 rclone authorize 完整输出）中提取合法的 token JSON。
+     * 从用户粘贴的文本（纯 JSON、rclone authorize 输出的明文 JSON 或 Base64 编码配置块）中提取合法的 token JSON。
      */
     public static String extractTokenJson(String rawInput) {
         if (rawInput == null || rawInput.isBlank()) {
@@ -314,22 +315,82 @@ public final class RcloneConfigStore {
                 text = text.substring(arrowStart + 4, arrowEnd).trim();
             }
         }
-        int firstBrace = text.indexOf('{');
-        int lastBrace = text.lastIndexOf('}');
-        if (firstBrace < 0 || lastBrace <= firstBrace) {
+        JsonObject parsed = parseTokenContainer(text);
+        if (parsed == null) {
             throw new IllegalArgumentException("No JSON token found in input");
         }
-        String candidate = text.substring(firstBrace, lastBrace + 1).trim();
-        JsonObject parsed;
-        try {
-            parsed = new JsonObject(candidate);
-        } catch (Exception e) {
-            throw new IllegalArgumentException("Invalid token JSON format");
-        }
-        if (StrUtil.isBlank(parsed.getString("access_token")) && StrUtil.isBlank(parsed.getString("refresh_token"))) {
+        JsonObject tokenObj = unwrapTokenObject(parsed);
+        if (tokenObj == null
+                || (StrUtil.isBlank(tokenObj.getString("access_token"))
+                && StrUtil.isBlank(tokenObj.getString("refresh_token")))) {
             throw new IllegalArgumentException("Token JSON must contain access_token or refresh_token");
         }
-        return parsed.encode();
+        return tokenObj.encode();
+    }
+
+    private static JsonObject parseTokenContainer(String text) {
+        int firstBrace = text.indexOf('{');
+        int lastBrace = text.lastIndexOf('}');
+        if (firstBrace >= 0 && lastBrace > firstBrace) {
+            String candidate = text.substring(firstBrace, lastBrace + 1).trim();
+            try {
+                return new JsonObject(candidate);
+            } catch (Exception e) {
+                throw new IllegalArgumentException("Invalid token JSON format");
+            }
+        }
+        // rclone authorize 带自定义参数 blob（如 client_id/client_secret/scope）时，
+        // 会输出无 '=' padding 的 Base64 编码 JSON（通常形如 {"token":"{...}"}）
+        String compact = text.replaceAll("\\s+", "");
+        if (compact.length() < 8) {
+            return null;
+        }
+        byte[] decoded = decodeBase64Flexible(compact);
+        if (decoded == null) {
+            return null;
+        }
+        String decodedText = new String(decoded, StandardCharsets.UTF_8).trim();
+        int bFirst = decodedText.indexOf('{');
+        int bLast = decodedText.lastIndexOf('}');
+        if (bFirst < 0 || bLast <= bFirst) {
+            return null;
+        }
+        try {
+            return new JsonObject(decodedText.substring(bFirst, bLast + 1).trim());
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static byte[] decodeBase64Flexible(String compact) {
+        try {
+            return Base64.getDecoder().decode(compact);
+        } catch (IllegalArgumentException ignored) {
+            try {
+                return Base64.getUrlDecoder().decode(compact);
+            } catch (IllegalArgumentException ignored2) {
+                return null;
+            }
+        }
+    }
+
+    private static JsonObject unwrapTokenObject(JsonObject parsed) {
+        if (StrUtil.isNotBlank(parsed.getString("access_token"))
+                || StrUtil.isNotBlank(parsed.getString("refresh_token"))) {
+            return parsed;
+        }
+        Object inner = parsed.getValue("token");
+        if (inner instanceof JsonObject innerObj) {
+            return innerObj;
+        }
+        if (inner instanceof String innerStr && StrUtil.isNotBlank(innerStr)) {
+            try {
+                return new JsonObject(innerStr.trim());
+            } catch (Exception e) {
+                throw new IllegalArgumentException("Invalid nested token JSON format");
+            }
+        }
+        return parsed;
     }
 
     /**
